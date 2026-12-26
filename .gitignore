@@ -1,0 +1,8 @@
+/target/
+/.claude/
+/.remember/
+/.superpowers/
+*.so
+__pycache__/
+.pytest_cache/
+.ruff_cache/
