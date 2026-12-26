@@ -32,11 +32,13 @@ G1 (`tests/test_g1_gate.py`): 1 writer, 4 readers, 2,000 SHA-256-verified frames
 ## Binding notes (learned the hard way)
 
 - `Ring::acquire` returns a guard whose `Drop` releases the reader bit; bindings use `acquire_bit` + `borrow_bytes` + `clear_bit` for explicit-release semantics. Do not construct temporary `Lease` values in bindings.
-- pyo3 0.29: `Python::detach` (not `allow_threads`); no user-facing buffer protocol, so Python views are pinned copies. Go cgo cannot live in `_test.go` files — the binding is `tests/go/shm.go`.
+- pyo3 0.29: `Python::detach` (not `allow_threads`); no user-facing buffer protocol, so zero-copy views mmap the ring from Python (`lease.view()` returns a memoryview over a read-only `mmap`, sliced via `payload_offset`/`total_size`) instead of exporting a Rust buffer. Go cgo cannot live in `_test.go` files — the binding is `tests/go/shm.go`.
+- mmap access must be passed as a keyword (`access=mmap.ACCESS_READ`); positionally it lands on `flags` (ACCESS_READ == MAP_SHARED == 1) and silently yields a writable mapping.
+- The writer's PINS_BUSY flag is cleared by a `PinsGuard` Drop plus an explicit `fetch_and`; disarm the guard before the manual clear or the flag stays set and every reader bails with Expired.
 - Errors map 1:1 across layers: `Invalid/Busy/Expired/Io` ↔ Python `ShmInvalid/SlotBusy/LeaseExpired/ShmIoError` ↔ C codes 1..4.
 
 ## Integration boundaries
 
-- The Go gateway owns ring creation, worker identity and epoch changes; it consumes the C ABI (`include/fusion_shm.h`), not this crate's Rust API. Nothing in fusion-gateway consumes it yet.
+- The Go gateway owns ring creation, worker identity and epoch changes; it consumes the C ABI (`include/fusion_shm.h`) via purego (`fusion-gateway/internal/media`, `FUSION_MEDIA_SHM=1` + `FUSION_SHM_DYLIB`), keeping CGO_ENABLED=0. `cargo build --release` produces both `libfusion_shm.a` (cgo/static) and `libfusion_shm.dylib` (purego).
 - Do not extend the 128-byte file-backed routing snapshot (`../fusion-mlx/fusion_mlx/routes_internal/route_snapshot.py`, `../fusion-gateway/internal/hardware/route_shm.go`) — that is telemetry, not a media ring.
 - Python publishes from a caller-owned buffer: the source is copied under the GIL with the buffer export held, then the publish runs under `Python::detach`.

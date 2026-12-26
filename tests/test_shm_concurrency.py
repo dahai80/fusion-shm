@@ -92,3 +92,42 @@ def test_mmap_close_rejected_while_exported():
         mapping.close()
     exported.release()
     mapping.close()
+
+
+def test_view_is_zero_copy_mmap_backed():
+    import mmap
+
+    ring = shm.ShmRing.create(1, PAGE)
+    payload = bytes(range(256)) * 64
+    key = ring.publish(payload, epoch=1, now_ms=0, ttl_ms=10_000)
+    lease = ring.acquire(key, worker=0)
+    with lease.view() as view:
+        assert isinstance(view, memoryview)
+        assert view.readonly
+        assert bytes(view) == payload
+        assert len(view) == len(payload)
+        # Zero copy: the view's backing object is the ring's own mmap,
+        # not a Python-side buffer copy.
+        assert isinstance(view.obj, mmap.mmap)
+
+
+def test_lease_context_manager_releases_bit():
+    ring = shm.ShmRing.create(1, PAGE)
+    key = ring.publish(b"frame", epoch=1, now_ms=0, ttl_ms=10_000)
+    with ring.acquire(key, worker=1) as lease:
+        assert lease.read() == b"frame"
+    # The reader bit is gone: worker 1 can acquire again immediately.
+    lease = ring.acquire(key, worker=1)
+    assert lease.read() == b"frame"
+    lease.release()
+
+
+def test_lease_context_manager_releases_on_exception():
+    ring = shm.ShmRing.create(1, PAGE)
+    key = ring.publish(b"frame", epoch=1, now_ms=0, ttl_ms=10_000)
+    with pytest.raises(RuntimeError):
+        with ring.acquire(key, worker=2) as lease:
+            raise RuntimeError("boom")
+    lease = ring.acquire(key, worker=2)
+    assert lease.read() == b"frame"
+    lease.release()

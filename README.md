@@ -37,17 +37,32 @@ Python:
 ```python
 ring = shm.ShmRing.create(slots, stride)
 key = ring.publish(data, epoch, now_ms, ttl_ms)   # -> (slot, generation)
-lease = ring.acquire(key, worker)
-data = lease.read()          # copied under a pin; raises LeaseExpired if reused
-with lease.view() as view:   # pinned window; writers get SlotBusy while held
-    ...
-lease.release()
+with ring.acquire(key, worker) as lease:          # releases the bit on exit
+    data = lease.read()      # copied under a pin; raises LeaseExpired if reused
+    with lease.view() as view:   # zero-copy memoryview over a read-only mmap
+        ...                    # the pin blocks writers for the view's lifetime
 ring.reclaim_dead_worker(worker)
 ```
 
+`lease.view()` mmaps the ring read-only and returns a memoryview sliced to the
+slot payload — no copy. The payload stays pinned while the view is open, so the
+writer gets `SlotBusy` instead of overwriting live bytes.
+
 Go (`tests/go` wraps the C ABI in `include/fusion_shm.h`): `Create/Attach`, `Publish`, `Acquire`, `Read`, `Release`, `AdvanceEpoch`, `ReclaimDeadWorker`; error codes 0..4.
+
+## Gateway integration
+
+`fusion-gateway` consumes this library through the same C ABI at runtime via
+purego (`internal/media`), keeping its CGO_ENABLED=0 build policy. Set
+`FUSION_MEDIA_SHM=1` and `FUSION_SHM_DYLIB=target/release/libfusion_shm.dylib`
+to make the gateway bootstrap the ring at boot, act as epoch authority, and
+reclaim dead workers on UDS EOF (`cargo build --release` produces the dylib).
 
 ## Known limits
 
-- Python `lease.read()` and `view()` copy the payload; a zero-copy Python memoryview needs a buffer-protocol binding pyo3 0.29 no longer exposes.
-- The Go gateway link is validated by tests only; nothing in fusion-gateway consumes it yet.
+- Generations roll over after 2^30 claims of a single slot; leases from the
+  previous cycle with the same generation value would alias (practically
+  unreachable at frame rates).
+- `lease.read()` copies the payload; only `view()` is zero-copy.
+- Slot `digest`/`checksum` fields are protocol-reserved and unused.
+

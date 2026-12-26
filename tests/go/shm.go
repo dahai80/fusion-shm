@@ -8,7 +8,10 @@ package shm
 // #include "fusion_shm.h"
 import "C"
 
-import "unsafe"
+import (
+	"math"
+	"unsafe"
+)
 
 // Ring is an attached FSHM0001 shared-memory ring.
 type Ring struct {
@@ -55,12 +58,21 @@ func (r *Ring) Free() {
 }
 
 // Fd exposes the underlying descriptor for further distribution.
-func (r *Ring) Fd() int {
-	return int(C.fshm_ring_fd(r.ptr))
+func (r *Ring) Fd() (int, error) {
+	if r == nil || r.ptr == nil {
+		return -1, Code(Invalid)
+	}
+	return int(C.fshm_ring_fd(r.ptr)), nil
 }
 
 // Publish copies data into a free slot and returns its (slot, generation) key.
 func (r *Ring) Publish(data []byte, epoch, nowMs, ttlMs uint64) (uint32, uint64, error) {
+	if r == nil || r.ptr == nil {
+		return 0, 0, Code(Invalid)
+	}
+	if uint64(len(data)) > math.MaxUint32 {
+		return 0, 0, Code(Invalid)
+	}
 	var slot C.uint32_t
 	var generation C.uint64_t
 	var src unsafe.Pointer
@@ -77,11 +89,17 @@ func (r *Ring) Publish(data []byte, epoch, nowMs, ttlMs uint64) (uint32, uint64,
 
 // Acquire sets this worker's lease bit on the slot.
 func (r *Ring) Acquire(slot uint32, generation uint64, worker uint32) error {
+	if r == nil || r.ptr == nil {
+		return Code(Invalid)
+	}
 	return errCode(C.fshm_acquire(r.ptr, C.uint32_t(slot), C.uint64_t(generation), C.uint32_t(worker)))
 }
 
 // Read copies the slot payload into buf under a pin. Lease bits are untouched.
 func (r *Ring) Read(slot uint32, generation uint64, buf []byte) (int, error) {
+	if r == nil || r.ptr == nil {
+		return 0, Code(Invalid)
+	}
 	var n C.uint32_t
 	var dst unsafe.Pointer
 	if len(buf) > 0 {
@@ -97,16 +115,25 @@ func (r *Ring) Read(slot uint32, generation uint64, buf []byte) (int, error) {
 
 // Release clears this worker's lease bit. False means the generation moved on.
 func (r *Ring) Release(slot uint32, generation uint64, worker uint32) bool {
+	if r == nil || r.ptr == nil {
+		return false
+	}
 	return C.fshm_release(r.ptr, C.uint32_t(slot), C.uint64_t(generation), C.uint32_t(worker)) == 1
 }
 
 // AdvanceEpoch moves the active epoch forward (monotonic).
 func (r *Ring) AdvanceEpoch(epoch uint64) {
+	if r == nil || r.ptr == nil {
+		return
+	}
 	C.fshm_advance_epoch(r.ptr, C.uint64_t(epoch))
 }
 
 // ReclaimDeadWorker clears every lease bit held by a dead worker.
 func (r *Ring) ReclaimDeadWorker(worker uint32) {
+	if r == nil || r.ptr == nil {
+		return
+	}
 	C.fshm_reclaim_dead_worker(r.ptr, C.uint32_t(worker))
 }
 

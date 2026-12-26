@@ -12,8 +12,10 @@ const READY: u64 = 2;
 const STATE_SHIFT: u32 = 32;
 const GEN_SHIFT: u32 = 34;
 const PINS_BUSY: u64 = 1 << 63;
+const MAX_GENERATION: u64 = (1 << 30) - 1;
 
 fn pack(generation: u64, state: u64, mask: u64) -> u64 {
+    debug_assert!(generation <= MAX_GENERATION);
     (generation << GEN_SHIFT) | (state << STATE_SHIFT) | mask
 }
 
@@ -27,6 +29,22 @@ fn state_of(control: u64) -> u64 {
 
 fn mask_of(control: u64) -> u64 {
     control & 0xFFFF_FFFF
+}
+
+/// Clears PINS_BUSY on drop unless disarmed, so a panic between the flag CAS
+/// and the manual release cannot wedge the slot for every future writer.
+struct PinsGuard<'a> {
+    pins: &'a AtomicU64,
+    armed: bool,
+}
+
+impl Drop for PinsGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            log::error!("PINS_BUSY guard dropped while armed: clearing flag after panic");
+            self.pins.fetch_and(!PINS_BUSY, Ordering::Release);
+        }
+    }
 }
 
 pub struct Mapping {
@@ -360,34 +378,52 @@ impl Ring {
                 continue;
             }
             // Flag held: new borrows see it and bail; existing ones drain here.
+            // The guard clears the flag even if a check closure panics.
+            let mut guard = PinsGuard { pins, armed: true };
             let drained = self.drain_pins(pins);
             let control = slot.control.load(Ordering::Acquire);
+            let generation = if gen_of(control) == MAX_GENERATION {
+                // Generation counter wrapped: roll to 0 instead of corrupting
+                // the state bits. Leases from the previous cycle expire.
+                log::warn!("claim_slot: slot {} generation rolled over", i);
+                0
+            } else {
+                gen_of(control) + 1
+            };
             let claimed = drained
                 && check(slot, control)
                 && slot
                     .control
                     .compare_exchange(
                         control,
-                        pack(gen_of(control) + 1, WRITING, 0),
+                        pack(generation, WRITING, 0),
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     )
                     .is_ok();
+            guard.armed = false;
             pins.fetch_and(!PINS_BUSY, Ordering::Release);
-            return claimed.then(|| Key {
+            return claimed.then_some(Key {
                 slot: i,
-                generation: gen_of(control) + 1,
+                generation,
             });
         }
     }
 
     fn drain_pins(&self, pins: &AtomicU64) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(10);
+        let mut spins = 0u32;
         while pins.load(Ordering::Acquire) & !PINS_BUSY != 0 {
             if std::time::Instant::now() > deadline {
                 return false;
             }
-            std::thread::yield_now();
+            // Brief spin, then back off so a preempted reader is not starved.
+            if spins < 64 {
+                std::thread::yield_now();
+                spins += 1;
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
         }
         true
     }
@@ -435,6 +471,10 @@ impl Ring {
     pub fn acquire_bit(&self, key: Key, worker: u32) -> Result<(), Error> {
         if worker as usize >= 32 {
             log::error!("acquire: worker {} out of range", worker);
+            return Err(Error::Invalid);
+        }
+        if key.generation > MAX_GENERATION {
+            log::error!("acquire: generation {} out of 30-bit range", key.generation);
             return Err(Error::Invalid);
         }
         let slot = self.slot_checked(key.slot)?;
@@ -542,7 +582,31 @@ impl Ring {
             log::error!("unpin: slot {} out of range", slot_idx);
             return;
         }
-        self.slot(slot_idx).pins().fetch_sub(1, Ordering::Release);
+        let pins = self.slot(slot_idx).pins();
+        loop {
+            let p = pins.load(Ordering::Acquire);
+            if p & !PINS_BUSY == 0 {
+                log::error!("unpin: slot {} pin count underflow ignored", slot_idx);
+                return;
+            }
+            if pins
+                .compare_exchange_weak(p, p - 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Total mapped size in bytes (for binding-layer mmap exports).
+    pub fn total_size(&self) -> usize {
+        self.map.layout.total
+    }
+
+    /// Byte offset of a slot payload inside the mapping (for mmap views).
+    pub fn payload_offset(&self, slot_idx: usize) -> Result<usize, Error> {
+        self.slot_checked(slot_idx)?;
+        Ok(self.map.layout.arena + slot_idx * self.map.layout.stride)
     }
 
     fn slot_checked(&self, i: usize) -> Result<&Slot, Error> {

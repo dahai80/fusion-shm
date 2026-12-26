@@ -18,7 +18,6 @@ import pytest
 import fusion_shm_py as shm
 
 PAGE = 16384
-SLOTS = 4
 READERS = 4
 FRAMES = 2000
 WORKER_BASE = 1

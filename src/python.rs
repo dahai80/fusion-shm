@@ -1,12 +1,13 @@
 use std::os::fd::AsRawFd;
+use std::sync::Mutex;
 
 use pyo3::buffer::PyBuffer;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyBufferError, PyException};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyMemoryView};
+use pyo3::types::PySlice;
 
-use crate::{Error, Key, Lease, PAGE, Ring, VIDEO};
+use crate::{Error, Key, PAGE, Ring, VIDEO};
 
 create_exception!(
     fusion_shm_py,
@@ -68,6 +69,18 @@ impl ShmLease {
         ring.ring.clear_bit(self.slot, self.generation, self.worker)
     }
 
+    /// Context manager support so `with ring.acquire(...) as lease:` always
+    /// releases the reader bit, even on exception paths.
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (*_exc))]
+    fn __exit__(&self, py: Python<'_>, _exc: &Bound<'_, PyAny>) -> bool {
+        self.release(py);
+        false
+    }
+
     /// Context manager exposing the payload as a read-only memoryview.
     /// The pin held for the view's lifetime blocks any writer overwrite.
     fn view(&self, py: Python<'_>) -> PyResult<ShmView> {
@@ -75,46 +88,91 @@ impl ShmLease {
             ring: self.ring.clone_ref(py),
             slot: self.slot,
             generation: self.generation,
+            mapping: Mutex::new(None),
+            view: Mutex::new(None),
         })
     }
 }
 
-/// A pinned, read-only view over one slot payload. Use as a context
-/// manager; the pin is released on exit.
+/// A pinned, zero-copy read-only view over one slot payload, backed by a
+/// read-only mmap of the ring. Use as a context manager; the pin is
+/// released and the mapping closed on exit.
 #[pyclass]
 struct ShmView {
     ring: Py<ShmRing>,
     slot: usize,
     generation: u64,
+    mapping: Mutex<Option<Py<PyAny>>>,
+    view: Mutex<Option<Py<PyAny>>>,
 }
 
 #[pymethods]
 impl ShmView {
-    fn __enter__<'py>(
-        self_: PyRef<'py, Self>,
-        py: Python<'py>,
-    ) -> PyResult<Bound<'py, PyMemoryView>> {
-        let ring = self_.ring.bind(py).borrow();
-        ring.ring.pin(self_.slot, self_.generation).map_err(raise)?;
-        let data = ring
-            .ring
-            .borrow_bytes(self_.slot, self_.generation, |d| d.to_vec());
-        match data {
-            Ok(data) => {
-                let bytes = PyBytes::new(py, &data);
-                PyMemoryView::from(&bytes)
-            }
+    fn __enter__<'py>(slf: PyRef<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if slf.view.lock().unwrap().is_some() {
+            return Err(ShmInvalid::new_err("view already active"));
+        }
+        let ring = slf.ring.bind(py).borrow();
+        let len = ring.ring.pin(slf.slot, slf.generation).map_err(raise)?;
+        match Self::build(&slf, py, len) {
+            Ok(view) => Ok(view.into_bound(py)),
             Err(err) => {
-                ring.ring.unpin(self_.slot);
-                Err(raise(err))
+                ring.ring.unpin(slf.slot);
+                Err(err)
             }
         }
     }
 
     #[pyo3(signature = (*_exc))]
-    fn __exit__(&self, py: Python<'_>, _exc: &Bound<'_, PyAny>) {
+    fn __exit__(&self, py: Python<'_>, _exc: &Bound<'_, PyAny>) -> bool {
+        if let Some(view) = self.view.lock().unwrap().take() {
+            if let Err(err) = view.bind(py).call_method0("release") {
+                log::error!("ShmView.__exit__: releasing memoryview failed: {err}");
+            }
+        }
+        if let Some(mapping) = self.mapping.lock().unwrap().take() {
+            if let Err(err) = mapping.bind(py).call_method0("close") {
+                log::error!("ShmView.__exit__: closing mmap failed: {err}");
+            }
+        }
         let ring = self.ring.bind(py).borrow();
         ring.ring.unpin(self.slot);
+        false
+    }
+}
+
+impl ShmView {
+    /// mmap the ring read-only and return a zero-copy memoryview of the
+    /// slot payload. The payload stays pinned for the view's lifetime, so
+    /// the writer cannot overwrite the bytes underneath.
+    fn build(slf: &Self, py: Python<'_>, len: usize) -> PyResult<Py<PyAny>> {
+        let (offset, total, fd) = {
+            let ring = slf.ring.bind(py).borrow();
+            (
+                ring.ring.payload_offset(slf.slot).map_err(raise)?,
+                ring.ring.total_size(),
+                ring.fileno(),
+            )
+        };
+        let mmap_mod = py.import("mmap")?;
+        let kwargs = pyo3::types::PyDict::new(py);
+        kwargs.set_item("access", mmap_mod.getattr("ACCESS_READ")?)?;
+        let mapping = mmap_mod.getattr("mmap")?.call((fd, total), Some(&kwargs))?;
+        let full = py
+            .import("builtins")?
+            .getattr("memoryview")?
+            .call1((mapping.clone(),))?;
+        let view = full.call_method1(
+            "__getitem__",
+            (PySlice::new(
+                py,
+                offset as isize,
+                (offset + len) as isize,
+                1,
+            ),),
+        )?;
+        *slf.mapping.lock().unwrap() = Some(mapping.unbind());
+        Ok(view.unbind())
     }
 }
 

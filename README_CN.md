@@ -37,17 +37,28 @@ Python：
 ```python
 ring = shm.ShmRing.create(slots, stride)
 key = ring.publish(data, epoch, now_ms, ttl_ms)   # -> (slot, generation)
-lease = ring.acquire(key, worker)
-data = lease.read()          # pin 保护下拷贝；槽位被复用时抛 LeaseExpired
-with lease.view() as view:   # pin 窗口；期间写者得到 SlotBusy
-    ...
-lease.release()
+with ring.acquire(key, worker) as lease:          # 退出时自动释放 reader bit
+    data = lease.read()      # pin 保护下拷贝；槽位被复用时抛 LeaseExpired
+    with lease.view() as view:   # 零拷贝 memoryview，底层为只读 mmap
+        ...                    # pin 期间写者得到 SlotBusy
 ring.reclaim_dead_worker(worker)
 ```
 
+`lease.view()` 以只读方式 mmap 共 ring，返回切到槽位 payload 的 memoryview，
+无拷贝。view 打开期间 payload 保持 pin，写者得到 `SlotBusy` 而不是覆盖活跃字节。
+
 Go（`tests/go` 封装 `include/fusion_shm.h` 的 C ABI）：`Create/Attach`、`Publish`、`Acquire`、`Read`、`Release`、`AdvanceEpoch`、`ReclaimDeadWorker`；错误码 0..4。
+
+## 网关接入
+
+`fusion-gateway` 通过 purego 在运行时加载同一 C ABI（`internal/media`），
+保持其 CGO_ENABLED=0 构建策略。设 `FUSION_MEDIA_SHM=1` 与
+`FUSION_SHM_DYLIB=target/release/libfusion_shm.dylib` 后，网关启动时创建
+ring、持有 epoch 权威、并在 UDS EOF 时回收死 worker（`cargo build --release`
+产出 dylib）。
 
 ## 已知限制
 
-- Python `lease.read()` 与 `view()` 均为拷贝语义；零拷贝 memoryview 需要 buffer 协议绑定，pyo3 0.29 已不再直接暴露。
-- Go 网关侧目前仅完成绑定层验证，fusion-gateway 尚未接入。
+- 单槽位被 claim 2^30 次后 generation 回绕为 0；上一周期同值租约会误配（帧率下实际不可达）。
+- `lease.read()` 仍为拷贝语义；仅 `view()` 是零拷贝。
+- 槽位 `digest`/`checksum` 字段为协议保留，未使用。
